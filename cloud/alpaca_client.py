@@ -105,6 +105,15 @@ class AlpacaClient:
     def close_position(self, symbol: str) -> dict:
         return self._request("DELETE", f"/v2/positions/{symbol}")
 
+    def get_activities(self, activity_type: str = "FILL",
+                       after: str | None = None,
+                       direction: str = "asc",
+                       page_size: int = 100) -> list:
+        params = f"?direction={direction}&page_size={page_size}"
+        if after:
+            params += f"&after={after}"
+        return self._request("GET", f"/v2/account/activities/{activity_type}{params}")
+
     def get_clock(self) -> dict:
         return self._request("GET", "/v2/clock")
 
