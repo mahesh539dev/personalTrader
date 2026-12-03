@@ -813,6 +813,142 @@ async def sync_fills(bot_send_fn=None):
         log.exception("Fill sync failed")
 
 
+async def backfill_trades(bot_send_fn=None):
+    """One-time backfill: pull all historical fills from Alpaca and match P&L.
+
+    Runs on startup to capture bracket legs and other fills that sync_fills
+    missed on previous days.
+    """
+    try:
+        alpaca = AlpacaClient()
+        # Look back 30 days
+        since = (date.today() - timedelta(days=30)).isoformat()
+
+        all_orders = []
+        for status in ("filled", "closed"):
+            orders = alpaca.get_orders(status=status, after=since, limit=500)
+            all_orders.extend(orders)
+
+        # Flatten: top-level orders + bracket legs
+        all_fills = []
+        seen_ids = set()
+        for order in all_orders:
+            if order["id"] not in seen_ids:
+                seen_ids.add(order["id"])
+                if order.get("filled_avg_price"):
+                    all_fills.append(order)
+            for leg in order.get("legs", []):
+                if leg["id"] not in seen_ids and leg.get("filled_avg_price") and leg.get("status") == "filled":
+                    seen_ids.add(leg["id"])
+                    leg.setdefault("symbol", order.get("symbol", ""))
+                    all_fills.append(leg)
+
+        created = 0
+        paired = 0
+        for fill in all_fills:
+            broker_id = fill["id"]
+            fill_price = float(fill.get("filled_avg_price") or 0)
+            fill_qty = float(fill.get("filled_qty") or 0)
+            filled_at = fill.get("filled_at")
+            symbol = fill.get("symbol", "")
+            side = fill.get("side", "buy")
+
+            if not fill_price or not fill_qty:
+                continue
+
+            # Parse the order date from created_at or filled_at
+            order_date_str = (fill.get("filled_at") or fill.get("created_at") or "")[:10]
+            try:
+                order_date = date.fromisoformat(order_date_str)
+            except ValueError:
+                order_date = date.today()
+
+            existing = db.fetch_one(
+                "SELECT id FROM trades WHERE broker_order_id = %s", (broker_id,)
+            )
+            if existing:
+                # Update fill info if missing
+                trade = db.get_trade(existing["id"])
+                if trade and not trade.get("fill_price"):
+                    db.update_trade(existing["id"], status="filled",
+                                    fill_price=fill_price, fill_qty=fill_qty, filled_at=filled_at)
+            else:
+                setup = "auto_close"
+                if side == "sell":
+                    parent_entry = db.fetch_one(
+                        """SELECT setup FROM trades WHERE symbol = %s AND side = 'buy'
+                           AND date = %s ORDER BY created_at DESC LIMIT 1""",
+                        (symbol, order_date),
+                    )
+                    if parent_entry and parent_entry.get("setup"):
+                        setup = parent_entry["setup"]
+
+                trade_id = db.insert_trade(
+                    trade_date=order_date,
+                    symbol=symbol,
+                    side=side,
+                    qty=int(fill_qty),
+                    setup=setup,
+                    entry_price=fill_price,
+                    stop_price=None, target_price=None,
+                    risk_per_share=None, max_loss=None, reward_risk=None,
+                    mc_target_pct=None, mc_stop_pct=None, mc_neither_pct=None,
+                    mc_history_wins=None, mc_history_total=None,
+                    risk_verdict="PASS", risk_reasons=[],
+                    fingerprint="", paper=config.alpaca_paper(),
+                )
+                db.update_trade(trade_id, status="filled", broker_order_id=broker_id,
+                                fill_price=fill_price, fill_qty=fill_qty, filled_at=filled_at)
+                existing = {"id": trade_id}
+                created += 1
+
+            # Compute P&L for sell fills that don't have it yet
+            trade = db.get_trade(existing["id"])
+            if trade and trade["side"] == "sell" and trade.get("pnl") is None:
+                entry_trade = db.fetch_one(
+                    """SELECT * FROM trades WHERE symbol = %s AND side = 'buy'
+                       AND status = 'filled' AND date = %s
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (symbol, order_date),
+                )
+                if entry_trade and entry_trade.get("fill_price"):
+                    entry_fp = float(entry_trade["fill_price"])
+                    pnl = (fill_price - entry_fp) * fill_qty
+                    risk = float(entry_trade.get("risk_per_share") or 1)
+                    pnl_r = round(pnl / (risk * fill_qty), 2) if risk else 0
+                    outcome = "target" if pnl > 0 else "stop"
+
+                    db.update_trade(existing["id"], pnl=pnl, pnl_r=pnl_r, outcome=outcome)
+
+                    already_paired = db.fetch_one(
+                        "SELECT id FROM trade_pairs WHERE exit_id = %s", (existing["id"],)
+                    )
+                    if not already_paired:
+                        db.insert_trade_pair(
+                            entry_id=entry_trade["id"],
+                            exit_id=existing["id"],
+                            symbol=symbol,
+                            pair_date=order_date,
+                            entry_price=entry_fp,
+                            exit_price=fill_price,
+                            qty=fill_qty,
+                            pnl=pnl,
+                            pnl_r=pnl_r,
+                            outcome=outcome,
+                        )
+                        paired += 1
+
+        if created or paired:
+            log.info("Backfill: created %d trade records, paired %d with P&L", created, paired)
+            if bot_send_fn:
+                await bot_send_fn(f"Backfill: found {created} missing fills, computed P&L for {paired} trades")
+        else:
+            log.info("Backfill: all fills already captured")
+
+    except Exception as e:
+        log.exception("Backfill trades failed")
+
+
 async def end_of_day(bot_send_fn=None):
     """16:05 ET — Sync fills, compute daily snapshot, send summary."""
     await sync_fills(bot_send_fn)
