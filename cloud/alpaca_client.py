@@ -84,7 +84,7 @@ class AlpacaClient:
         return self._request("GET", f"/v2/orders/{order_id}")
 
     def get_orders(self, status: str = "open", after: str | None = None,
-                   limit: int = 50) -> list:
+                   limit: int = 500) -> list:
         params = f"?status={status}&limit={limit}&nested=true"
         if after:
             params += f"&after={after}"
