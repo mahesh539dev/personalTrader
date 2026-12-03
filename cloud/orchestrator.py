@@ -187,6 +187,8 @@ async def orb_scan(bot_send_fn=None, send_trade_fn=None):
         at_time = now_et.strftime("%H:%M")
 
         log.info("ORB scan starting at %s", at_time)
+        if bot_send_fn:
+            await bot_send_fn(f"ORB scan starting at {at_time}...")
 
         r = await run_tool("trader-scanner/scan.py", ["orb", "--at", at_time], timeout=600)
         steps["orb"] = {"exit_code": r.returncode}
