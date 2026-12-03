@@ -208,7 +208,7 @@ async def orb_scan(bot_send_fn=None, send_trade_fn=None):
             log.info("ORB scan at %s: no breakouts found", at_time)
             db.finish_pipeline_run(run_id, "completed", steps)
             if bot_send_fn:
-                await bot_send_fn(f"ORB scan at {at_time}: 0 breakouts found")
+                await bot_send_fn(f"ORB {at_time}: no hits")
             return
 
         hit_syms = ", ".join(h["symbol"] for h in hits[:10])
@@ -695,13 +695,40 @@ async def sync_fills(bot_send_fn=None):
 
         for order in filled:
             broker_id = order["id"]
+            fill_price = float(order.get("filled_avg_price") or 0)
+            fill_qty = float(order.get("filled_qty") or 0)
+            filled_at = order.get("filled_at")
+            symbol = order.get("symbol", "")
+            side = order.get("side", "buy")
+
             existing = db.fetch_one(
                 "SELECT id FROM trades WHERE broker_order_id = %s", (broker_id,)
             )
-            if existing:
-                fill_price = float(order.get("filled_avg_price") or 0)
-                fill_qty = float(order.get("filled_qty") or 0)
-                filled_at = order.get("filled_at")
+
+            if not existing:
+                # Unrecognized fill (e.g. from close_position, forced_flatten,
+                # or close_stale_positions) — create a trade record so the
+                # dashboard and trade_pairs can track it.
+                trade_id = db.insert_trade(
+                    trade_date=date.today(),
+                    symbol=symbol,
+                    side=side,
+                    qty=int(fill_qty),
+                    setup="auto_close",
+                    entry_price=fill_price,
+                    stop_price=None, target_price=None,
+                    risk_per_share=None, max_loss=None, reward_risk=None,
+                    mc_target_pct=None, mc_stop_pct=None, mc_neither_pct=None,
+                    mc_history_wins=None, mc_history_total=None,
+                    risk_verdict="PASS", risk_reasons=[],
+                    fingerprint="", paper=config.alpaca_paper(),
+                )
+                db.update_trade(trade_id, status="filled", broker_order_id=broker_id,
+                                fill_price=fill_price, fill_qty=fill_qty, filled_at=filled_at)
+                existing = {"id": trade_id}
+                log.info("Captured unrecognized fill %s %s %s at $%.2f",
+                         side, int(fill_qty), symbol, fill_price)
+            else:
                 db.update_trade(
                     existing["id"],
                     status="filled",
@@ -710,22 +737,28 @@ async def sync_fills(bot_send_fn=None):
                     filled_at=filled_at,
                 )
 
-                # Compute P&L for sell fills
-                trade = db.get_trade(existing["id"])
-                if trade and trade["side"] == "sell":
-                    entry_trade = db.fetch_one(
-                        """SELECT * FROM trades WHERE symbol = %s AND side = 'buy'
-                           AND status = 'filled' AND date = %s
-                           ORDER BY created_at DESC LIMIT 1""",
-                        (trade["symbol"], today_str),
-                    )
-                    if entry_trade and entry_trade["fill_price"]:
-                        pnl = (fill_price - entry_trade["fill_price"]) * fill_qty
-                        risk = entry_trade.get("risk_per_share") or 1
-                        pnl_r = round(pnl / (risk * fill_qty), 2) if risk else 0
-                        outcome = "target" if pnl > 0 else "stop"
+            # Compute P&L for sell fills
+            trade = db.get_trade(existing["id"])
+            if trade and trade["side"] == "sell":
+                entry_trade = db.fetch_one(
+                    """SELECT * FROM trades WHERE symbol = %s AND side = 'buy'
+                       AND status = 'filled' AND date = %s
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (trade["symbol"], today_str),
+                )
+                if entry_trade and entry_trade["fill_price"]:
+                    pnl = (fill_price - entry_trade["fill_price"]) * fill_qty
+                    risk = entry_trade.get("risk_per_share") or 1
+                    pnl_r = round(pnl / (risk * fill_qty), 2) if risk else 0
+                    outcome = "target" if pnl > 0 else "stop"
 
-                        db.update_trade(existing["id"], pnl=pnl, pnl_r=pnl_r, outcome=outcome)
+                    db.update_trade(existing["id"], pnl=pnl, pnl_r=pnl_r, outcome=outcome)
+
+                    # Avoid duplicate trade_pairs
+                    already_paired = db.fetch_one(
+                        "SELECT id FROM trade_pairs WHERE exit_id = %s", (existing["id"],)
+                    )
+                    if not already_paired:
                         db.insert_trade_pair(
                             entry_id=entry_trade["id"],
                             exit_id=existing["id"],
@@ -739,12 +772,12 @@ async def sync_fills(bot_send_fn=None):
                             outcome=outcome,
                         )
 
-                        if bot_send_fn:
-                            sign = "+" if pnl >= 0 else ""
-                            await bot_send_fn(
-                                f"FILLED: {trade['side'].upper()} {int(fill_qty)} {trade['symbol']} "
-                                f"at ${fill_price:.2f} — P&L: {sign}${pnl:.2f} ({sign}{pnl_r}R)"
-                            )
+                    if bot_send_fn:
+                        sign = "+" if pnl >= 0 else ""
+                        await bot_send_fn(
+                            f"FILLED: {trade['side'].upper()} {int(fill_qty)} {trade['symbol']} "
+                            f"at ${fill_price:.2f} — P&L: {sign}${pnl:.2f} ({sign}{pnl_r}R)"
+                        )
 
     except Exception as e:
         log.exception("Fill sync failed")
