@@ -691,30 +691,61 @@ async def sync_fills(bot_send_fn=None):
     try:
         alpaca = AlpacaClient()
         today_str = date.today().isoformat()
-        filled = alpaca.get_orders(status="filled", after=today_str)
 
-        for order in filled:
-            broker_id = order["id"]
-            fill_price = float(order.get("filled_avg_price") or 0)
-            fill_qty = float(order.get("filled_qty") or 0)
-            filled_at = order.get("filled_at")
-            symbol = order.get("symbol", "")
-            side = order.get("side", "buy")
+        # Query both filled and closed orders to catch bracket legs
+        filled = alpaca.get_orders(status="filled", after=today_str)
+        closed = alpaca.get_orders(status="closed", after=today_str)
+        seen_ids = set()
+        combined = []
+        for o in filled + closed:
+            if o["id"] not in seen_ids:
+                seen_ids.add(o["id"])
+                combined.append(o)
+
+        # Collect all fills to process: top-level orders + bracket legs
+        all_fills = []
+        for order in combined:
+            all_fills.append(order)
+            for leg in order.get("legs", []):
+                if leg.get("filled_avg_price") and leg.get("status") == "filled":
+                    leg.setdefault("symbol", order.get("symbol", ""))
+                    all_fills.append(leg)
+
+        for fill in all_fills:
+            broker_id = fill["id"]
+            fill_price = float(fill.get("filled_avg_price") or 0)
+            fill_qty = float(fill.get("filled_qty") or 0)
+            filled_at = fill.get("filled_at")
+            symbol = fill.get("symbol", "")
+            side = fill.get("side", "buy")
+
+            if not fill_price or not fill_qty:
+                continue
 
             existing = db.fetch_one(
                 "SELECT id FROM trades WHERE broker_order_id = %s", (broker_id,)
             )
 
             if not existing:
-                # Unrecognized fill (e.g. from close_position, forced_flatten,
-                # or close_stale_positions) — create a trade record so the
-                # dashboard and trade_pairs can track it.
+                # Unrecognized fill (bracket leg, close_position, forced_flatten,
+                # etc.) — create a trade record so the dashboard can track it.
+                setup = "auto_close"
+                # Determine setup from parent entry if this is a bracket leg exit
+                if side == "sell":
+                    parent_entry = db.fetch_one(
+                        """SELECT setup FROM trades WHERE symbol = %s AND side = 'buy'
+                           AND date = %s ORDER BY created_at DESC LIMIT 1""",
+                        (symbol, today_str),
+                    )
+                    if parent_entry and parent_entry.get("setup"):
+                        setup = parent_entry["setup"]
+
                 trade_id = db.insert_trade(
                     trade_date=date.today(),
                     symbol=symbol,
                     side=side,
                     qty=int(fill_qty),
-                    setup="auto_close",
+                    setup=setup,
                     entry_price=fill_price,
                     stop_price=None, target_price=None,
                     risk_per_share=None, max_loss=None, reward_risk=None,
@@ -726,8 +757,8 @@ async def sync_fills(bot_send_fn=None):
                 db.update_trade(trade_id, status="filled", broker_order_id=broker_id,
                                 fill_price=fill_price, fill_qty=fill_qty, filled_at=filled_at)
                 existing = {"id": trade_id}
-                log.info("Captured unrecognized fill %s %s %s at $%.2f",
-                         side, int(fill_qty), symbol, fill_price)
+                log.info("Captured fill %s %s %s at $%.2f (order %s)",
+                         side, int(fill_qty), symbol, fill_price, broker_id[:12])
             else:
                 db.update_trade(
                     existing["id"],
@@ -754,7 +785,6 @@ async def sync_fills(bot_send_fn=None):
 
                     db.update_trade(existing["id"], pnl=pnl, pnl_r=pnl_r, outcome=outcome)
 
-                    # Avoid duplicate trade_pairs
                     already_paired = db.fetch_one(
                         "SELECT id FROM trade_pairs WHERE exit_id = %s", (existing["id"],)
                     )
